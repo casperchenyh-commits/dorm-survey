@@ -1,5 +1,5 @@
 /* 有網路就拿最新版，3 秒內拿不到就用存在裝置上的版本 */
-const C = 'dorm-570d2da22d';
+const C = 'dorm-176af43b6f';
 const FILES = ['./', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(
   caches.open(C).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
