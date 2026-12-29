@@ -246,7 +246,67 @@ const F=()=>P.floors[fi]||P.floors[fi=0],R=()=>F().rooms.find(r=>r.id==sel),step
 function keep(){try{localStorage.setItem(KEY,JSON.stringify(store))}catch(e){saveMsg='這台裝置無法儲存，請先匯出'}}
 function commit(){const j=JSON.stringify(P);if(j!=last){undo.push(last);if(undo.length>80)undo.shift();redo=[];P.updated=Date.now();P.dirty=true;last=JSON.stringify(P);keep();push()}draw();panel()}
 function swap(a,b){if(!a.length)return;b.push(last);const dirtyId=P.id;P=JSON.parse(a.pop());P.id=dirtyId;P.updated=Date.now();P.dirty=true;store.items[P.id]=P;last=JSON.stringify(P);sel=selOp=fs=null;mi=0;if(!P.floors[fi])fi=0;keep();push();draw();panel()}
-function push(){}
+/* ---------- 雲端同步（不分廠商） ----------
+   案場一律先存在裝置上，連得上雲端時再上傳。每個案場一個檔案。
+   cloudApi 由各雲端實作：
+     name                     顯示名稱
+     list()                   → [{id, rev}]            全部檔案與版本
+     get(id)                  → {rev, data}            data 是下面 pack() 的內容
+     put(id, data, rev|null)  → rev                    rev 不是最新時丟出 {conflict:true}；null 表示新檔
+   登入失效時丟出 {auth:true}。 */
+let cloudApi=null,cloudAuth=false,syncing=false,again=false,syncT;
+store.meta||={};store.tomb||={};
+const pack=p=>{const c=clone(p);for(const k of ['dirty','synced','sample'])delete c[k];return c},same=(a,b)=>JSON.stringify(pack(a))==JSON.stringify(pack(b));
+const waiting=()=>Object.values(store.items).filter(p=>p.dirty).length+Object.keys(store.tomb).length;
+const status=t=>{saveMsg=t;if(tab=='site'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName))panel()};
+function push(ms=1500){clearTimeout(syncT);if(cloudApi)syncT=setTimeout(sync,ms)}
+async function sync(){if(!cloudApi)return;if(syncing){again=true;return}
+ const offline=()=>`沒有網路，先存在這台裝置。${waiting()?`有 ${waiting()} 個案場待上傳`:''}`;
+ if(!navigator.onLine){status(offline());return}
+ syncing=true;again=false;cloudAuth=false;let held=false;
+ try{const remote=new Map((await cloudApi.list()).map(f=>[f.id,f.rev]));
+  /* 下載別台裝置改過的 */
+  for(const [id,rev] of remote){if(store.meta[id]?.rev==rev)continue;const f=await cloudApi.get(id),d=f.data,m=store.items[id];
+   if(store.tomb[id]){delete store.tomb[id]}/* 刪除後別台又改過：以雲端為準，不刪 */
+   if(id==P.id&&(ink.length||stroke||vo||act||dlg.open)){held=true;continue}/* 正在畫，這次先不動 */
+   if(d?.deleted){if(m?.dirty)store.meta[id]={rev:f.rev};else{store.meta[id]={rev:f.rev,gone:true};if(m){delete store.items[id];if(P.id==id)openP(fresh().id)}}continue}
+   if(!Array.isArray(d?.floors))continue;
+   if(m?.dirty&&same(m,d)){delete m.dirty;m.synced=true;if(m===P)last=JSON.stringify(P);store.meta[id]={rev:f.rev};continue}
+   let mine=null;if(m?.dirty){/* 兩邊都改過：兩份都留，正在看的那份繼續開著 */const c=clone(m);c.id=uid();c.name=(c.name.slice(0,30)+'（這台的版本）');delete c.synced;store.items[c.id]=c;mine=c.id}
+   store.items[id]={...d,id,synced:true};store.meta[id]={rev:f.rev};if(P.id==id)openP(mine||id)}
+  /* 雲端檔案被人直接刪掉：裝置上的保留，等下次修改再上傳 */
+  for(const id in store.meta)if(!remote.has(id)){delete store.meta[id];delete store.tomb[id]}
+  keep();
+  /* 上傳 */
+  for(const p of Object.values(store.items))if(p.dirty){if(held&&p.id==P.id)continue;const u=p.updated,id=p.id,rev=await cloudApi.put(id,pack(p),store.meta[id]?.rev??null);store.meta[id]={rev};const q=store.items[id];if(q&&q.updated==u){delete q.dirty;q.synced=true;if(q===P)last=JSON.stringify(P)}keep()}
+  for(const id in store.tomb){const rev=await cloudApi.put(id,{deleted:true,at:Date.now()},store.meta[id]?.rev??null);store.meta[id]={rev,gone:true};delete store.tomb[id];keep()}
+  if(!cloudApi){syncing=false;return}chrome();status(`已存到 ${cloudApi.name}`);if(waiting()||held)push(held?8000:1500)
+ }catch(e){if(!cloudApi);else if(e?.conflict){again=true}else if(e?.auth){cloudAuth=true;status('需要重新連接雲端。案場先存在這台裝置')}else if(e?.full)status('雲端空間滿了，案場先存在這台裝置');else{status(navigator.onLine?`暫時連不上雲端，先存在這台裝置，稍後再試`:offline());push(30000)}}
+ syncing=false;keep();if(again)push(500)}
+addEventListener('online',()=>push(300));addEventListener('offline',()=>{if(cloudApi)sync()});document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='visible')push(300);else keep()});
+/* ---------- Dropbox ----------
+   公開網頁用的 PKCE 授權：DBX_KEY 是可公開的 App key，不需要也不可以放 App secret。
+   權限只有 App 專用資料夾。更新權杖只存在使用者的裝置。 */
+const DBX_KEY='baypx3ib7ydvocb',DBX='dorm.dbx';let dbx=null,dbxTok=null,pkce=null;try{dbx=JSON.parse(localStorage.getItem(DBX))}catch(e){}
+async function dbxToken(form){const r=await fetch('https://api.dropboxapi.com/oauth2/token',{method:'POST',body:new URLSearchParams({client_id:DBX_KEY,...form})});if(r.status==400||r.status==401)throw{auth:true};if(!r.ok)throw Error('dropbox '+r.status);const j=await r.json();dbxTok={t:j.access_token,till:Date.now()+(j.expires_in-300)*1000};return j}
+async function dbxCall(host,path,arg,body){for(let i=0;;i++){if(!dbxTok||dbxTok.till<Date.now())await dbxToken({grant_type:'refresh_token',refresh_token:dbx.rt});
+ const content=host=='content',h={Authorization:'Bearer '+dbxTok.t};if(content){h['Dropbox-API-Arg']=JSON.stringify(arg);if(body!=null)h['Content-Type']='application/octet-stream'}else if(arg)h['Content-Type']='application/json';
+ const r=await fetch(`https://${host}.dropboxapi.com/2/${path}`,{method:'POST',headers:h,body:content?body:arg?JSON.stringify(arg):undefined});if(r.ok)return r;
+ if(r.status==401&&!i){dbxTok=null;continue}if(r.status==401)throw{auth:true};
+ if(r.status==409){const s=(await r.json().catch(()=>({}))).error_summary||'';if(/conflict/.test(s))throw{conflict:true};if(/insufficient_space/.test(s))throw{full:true};throw Error(s)}throw Error('dropbox '+r.status)}}
+const dbxApi={name:'Dropbox',
+ async list(){const L=[];let j=await(await dbxCall('api','files/list_folder',{path:''})).json();for(;;){for(const f of j.entries){const m=/^([\w-]{1,40})\.json$/.exec(f.name);if(f['.tag']=='file'&&m)L.push({id:m[1],rev:f.rev})}if(!j.has_more)return L;j=await(await dbxCall('api','files/list_folder/continue',{cursor:j.cursor})).json()}},
+ async get(id){const r=await dbxCall('content','files/download',{path:`/${id}.json`}),rev=JSON.parse(r.headers.get('dropbox-api-result')).rev;let data=null;try{data=await r.json()}catch(e){}return{rev,data}},
+ async put(id,data,rev){return(await(await dbxCall('content','files/upload',{path:`/${id}.json`,mode:rev?{'.tag':'update',update:rev}:'add',autorename:false,mute:true,strict_conflict:true},JSON.stringify(data))).json()).rev}};
+const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+function dbxStart(){if(dbx?.rt){cloudApi=dbxApi;saveMsg='連接 Dropbox 中…';push(100)}}
+const cloudRow=()=>`<div class="seg">${dbx?.rt&&!cloudAuth?'<button data-act="dbxsync">立即同步</button><button data-act="dbxoff">中斷 Dropbox</button>':`<button class="main" data-act="dbxon">${dbx?.rt?'重新連接':'連接'} Dropbox</button>`}</div>`;
+const dbxActs={dbxsync:()=>{status('同步中…');sync()},
+ dbxon:async()=>{const v=b64u(crypto.getRandomValues(new Uint8Array(48))),c=b64u(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v)));pkce=v;
+  ask(`<h2>連接 Dropbox</h2><p>每台裝置只要做一次。</p><p>1. <a href="https://www.dropbox.com/oauth2/authorize?${esc(new URLSearchParams({client_id:DBX_KEY,response_type:'code',token_access_type:'offline',code_challenge:c,code_challenge_method:'S256'}).toString())}" target="_blank" rel="noopener"><b>打開 Dropbox</b></a>，登入後按「允許」。</p><p>2. 複製 Dropbox 顯示的代碼，回到這裡貼上。</p><input id="dbxcode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Dropbox 代碼" placeholder="在這裡貼上代碼"><p id="dbxerr" role="alert"></p><div class="seg"><button data-act="cancel">取消</button><button class="main" data-act="dbxgo">連接</button></div>`)},
+ dbxgo:async()=>{const code=$('dbxcode').value.trim(),err=t=>{if($('dbxerr'))$('dbxerr').textContent=t};if(!code){err('請先貼上代碼');return}err('連接中…');try{const j=await dbxToken({grant_type:'authorization_code',code,code_verifier:pkce});if(!j.refresh_token)throw Error();dbx={rt:j.refresh_token};localStorage.setItem(DBX,JSON.stringify(dbx));cloudAuth=false;for(const p of real())if(!store.meta[p.id]&&!p.dirty)p.dirty=true;last=JSON.stringify(P);keep();dlg.close();cloudApi=dbxApi;status('同步中…');sync()}catch(e){err(e?.auth?'代碼不對或已過期，請重新打開 Dropbox 取得新的代碼':'連不上 Dropbox，請檢查網路後再試')}},
+ dbxoff:()=>ask('<h2>中斷 Dropbox？</h2><p>案場會留在這台裝置，Dropbox 裡的檔案也不會刪除，但之後的修改不再上傳。</p><div class="seg"><button data-act="cancel">取消</button><button class="del" data-act="dbxoffyes">中斷</button></div>'),
+ dbxoffyes:async()=>{dlg.close();cloudApi=null;clearTimeout(syncT);dbxCall('api','auth/token/revoke').catch(()=>{});dbx=null;localStorage.removeItem(DBX);store.meta={};store.tomb={};keep();status('已中斷 Dropbox。案場只存在這台裝置，請定期備份。')}};
 function openP(id){vo=null;ink=[];mi=0;arm=null;kind='out';fs=null;P=store.items[id];store.cur=id;purge(id);fi=0;sel=selOp=null;undo=[];redo=[];last=JSON.stringify(P);keep();draw();fit();panel()}
 
 /* ---------- 畫布 ---------- */
@@ -462,7 +522,7 @@ function pRoom(){if(step()==2)return pMeas();const r=R();if(!r){const f=F();retu
  return h+`<div class="seg">${r.type=='bed'?'<button data-act="split">隔間</button>':''}${F().outline?'<button data-act="merge">拆牆合併</button>':'<button data-act="dup">複製</button><button class="del" data-act="del">刪除</button>'}</div>`}
 function pSite(){const l=recent();return`<h2>案場資料</h2><div class="grid"><div class="w">${inp('pn','案場名稱',P.name,'P.name','type="text" maxlength="40"')}</div>${selc('pc','縣市',Object.keys(CITY).map(c=>[c,c]),P.city,'P.city')}${selc('pb','建物類型',Object.entries(BT),P.bt,'P.bt')}${inp('pt','整棟地上樓層數',P.top,'P.top','type="number" inputmode="numeric" step="1" min="1"')}${inp('pg','整棟總樓地板 ㎡',P.gfa||'','P.gfa')}${selc('pf','構造',[['1','防火構造（RC、SRC）'],['0','非防火構造（鐵皮等）']],P.fp?'1':'0','P.fp')}<div class="w">${inp('po','備註',P.note||'','P.note','type="text" maxlength="200"')}</div></div>
 <div class="seg"><button id="bpng" class="main" data-act="png">匯出圖檔</button><button data-act="copy">複製文字摘要</button></div><p id="msg" role="status"></p>
-<h3>我的案場</h3><p><small>${esc(saveMsg)}</small></p><div class="rows">${l.map(p=>`<div><button class="t" data-act="open" data-id="${esc(p.id)}">${p.id==P.id?'<b>':''}${esc(p.name)}${p.id==P.id?'</b>':''}<br><small>${esc(p.city)}，${new Date(p.updated).toLocaleDateString('zh-TW')}</small></button><button class="del" data-act="delp" data-id="${esc(p.id)}">刪除</button></div>`).join('')}</div><div class="seg"><button class="main" data-act="newp">新增案場</button><button data-act="dupp">複製這個案場</button><button data-act="sample">開啟範例</button></div><h3>備份與搬移</h3><p><small>備份包含全部案場，可以在另一台裝置或另一個版本匯入。</small></p><div class="seg"><button id="bfile" data-act="backup">備份成檔案</button><button data-act="backcopy">複製備份</button><button data-act="restore">匯入備份</button></div><p id="msg2" role="status"></p>`}
+<h3>我的案場</h3><p><small>${esc(saveMsg)}</small></p>${cloudRow()}<div class="rows">${l.map(p=>`<div><button class="t" data-act="open" data-id="${esc(p.id)}">${p.id==P.id?'<b>':''}${esc(p.name)}${p.id==P.id?'</b>':''}<br><small>${esc(p.city)}，${new Date(p.updated).toLocaleDateString('zh-TW')}</small></button><button class="del" data-act="delp" data-id="${esc(p.id)}">刪除</button></div>`).join('')}</div><div class="seg"><button class="main" data-act="newp">新增案場</button><button data-act="dupp">複製這個案場</button><button data-act="sample">開啟範例</button></div><h3>備份與搬移</h3><p><small>備份包含全部案場，可以在另一台裝置或另一個版本匯入。</small></p><div class="seg"><button id="bfile" data-act="backup">備份成檔案</button><button data-act="backcopy">複製備份</button><button data-act="restore">匯入備份</button></div><p id="msg2" role="status"></p>`}
 const pLaw=()=>`<h2>人數怎麼算</h2><p>每間寢室面積除以每人 3.6 ㎡，無條件捨去，再逐間相加。開啟 RBA 時，每人面積同樣是 3.6 ㎡，但每個隔間最多算 8 人；超過就提示隔間。兩個數字都可在檢核頁調整。</p><p>畫了衛浴後，再依馬桶數設上限：男每 25 人、女每 15 人各 1 個。走廊、廚房、衛浴與客廳不算居住面積。</p><h3>外框怎麼推算</h3><p>量到的長度照用，沒量的線依手繪比例推算，讓外框剛好閉合。同方向都量完卻對不起來時，會提示差幾公分。室內每道隔間牆以 10 公分厚計，並從面積扣除。柱子、樓梯、電梯、管道間與挖空也會從所在房間扣除。</p><h3>語音輸入尺寸</h3><p>量尺寸時按「語音」。可以說「三米二」「三點二五」「三百二十公分」，也可以連續說「一號三米二，二號四米五」。沒說編號就依序往下填，填入前會先列出聽到的數字。</p><p>按「語音」後，用鍵盤上的麥克風說。</p><h3>RBA 公開準則的面積分級（參考）</h3><div class="rows"><div><b>4.5 ㎡ 以上</b>　符合</div><div><b>3.5 至 4.5 ㎡</b>　輕微缺失</div><div><b>2.5 至 3.5 ㎡</b>　主要缺失</div><div><b>未達 2.5 ㎡</b>　優先缺失</div></div><p><small>以上分級只供稽核前參考，不影響人數計算。每人 3.6 ㎡、每隔間 8 人是依實務設定，公開準則未寫出 8 人上限。客戶若有自己的標準，以客戶為準。</small></p><h3>縣市差異</h3><p>消防設備門檻是全國一致。本工具的縣市選項影響住宅大樓的公安申報施行日，並未收錄各地自治條例與個案認定。</p><h3>法規來源</h3><div class="rows">${SRC.map(([t,u])=>`<div><a href="${esc(u)}" target="_blank" rel="noopener">${esc(t)}</a></div>`).join('')}</div><p><small>法規資料查證日 115 年 12 月 28 日。結果供場勘初判；正式申請與申報，請由建築師、消防設備師及主管機關認定。</small></p>`;
 let down=false,wait=false;addEventListener('pointerdown',()=>down=true,true);for(const x of ['pointerup','pointercancel'])addEventListener(x,()=>setTimeout(()=>{down=false;if(wait){wait=false;panel()}},30),true);
 let lastTab='';function panel(){if(down&&$('panel').contains(document.activeElement)){wait=true;return}const a=document.activeElement?.id,el=$('panel'),st=el.scrollTop,k=tab+(tab=='room'?sel+'/'+selOp:'');el.innerHTML={check:pCheck,room:pRoom,site:pSite,law:pLaw}[tab]();el.scrollTop=k==lastTab?st:0;lastTab=k;if(a&&$(a)&&el.contains($(a))){const i=$(a);i.focus({preventScroll:true});if(i.select&&i.type!='checkbox')i.select()}for(const i of ['bpng','bfile'])if($(i))$(i).hidden=!dl}
@@ -515,19 +575,19 @@ const A={undo:()=>{if(ink.length){ink.pop();draw()}else{fs=null;swap(undo,redo)}
  dosplit:d=>{if(dlg.open)dlg.close();const i=P.floors.findIndex(f=>f.rooms.some(r=>r.id==d.id));if(i<0)return;fi=i;split(F().rooms.find(r=>r.id==d.id),+d.k);commit()},
  open:d=>openP(d.id),newp:()=>{openP(fresh().id);say('已新增，可以開始手繪')},sample:()=>{const p=sample();store.items[p.id]=p;openP(p.id)},dupp:()=>{const p=clone(P);p.id=uid();p.name=(p.name+' 複本').slice(0,40);p.updated=Date.now();p.dirty=true;delete p.synced;delete p.sample;store.items[p.id]=p;openP(p.id);push()},
  delp:d=>ask(`<h2>刪除「${esc(store.items[d.id].name)}」？</h2><p>刪除後無法復原。</p><div class="seg"><button data-act="cancel">取消</button><button class="del" data-act="delyes" data-id="${esc(d.id)}">刪除</button></div>`),
- delyes:async d=>{dlg.close();const s=store.items[d.id]?.synced;if(s&&!cloud){say('雲端尚未連上，請稍後再刪除');return}if(s)try{await cloud.doc(d.id).delete()}catch(e){say('刪除失敗，請再試一次');return}delete store.items[d.id];if(P.id==d.id){openP(fresh().id)}else{keep();panel()}},
+ delyes:d=>{dlg.close();const id=d.id;if(store.meta[id])store.tomb[id]=1;delete store.items[id];if(P.id==id)openP(fresh().id);else{keep();panel()}push()},
  backup:async()=>{const n=real().length;if(!n){say3('還沒有案場可以備份');return}const d=new Date(),z=v=>String(v).padStart(2,'0');try{await dl.save({filename:`場勘備份-${d.getFullYear()}${z(d.getMonth()+1)}${z(d.getDate())}.json`,data:new Blob([backup()],{type:'application/json'})});say3(`已備份 ${n} 個案場`)}catch(e){say3('沒有存成檔案。可以再試一次，或改用「複製備份」')}},
  backcopy:async()=>{const n=real().length;if(!n){say3('還沒有案場可以備份');return}try{await navigator.clipboard.writeText(backup());say3(`已複製 ${n} 個案場，到另一邊按「匯入備份」貼上`)}catch(e){ask(`<h2>複製備份</h2><p>長按下面的文字，全選後複製。</p><textarea id="btxt" readonly rows="6">${esc(backup())}</textarea><div class="seg"><button class="main" data-act="cancel">完成</button></div>`);$('btxt').select()}},
  restore:()=>ask('<h2>匯入備份</h2><p>貼上複製的備份，或選擇備份檔。現有案場會保留，同一案場留較新的。</p><textarea id="rtxt" rows="5" aria-label="備份內容" placeholder="在這裡貼上"></textarea><p><input type="file" id="rfile" aria-label="備份檔" accept=".json,application/json,text/plain"></p><p id="rerr" role="alert"></p><div class="seg"><button data-act="cancel">取消</button><button class="main" data-act="dorestore">匯入</button></div>'),
  dorestore:async()=>{try{const f=$('rfile').files[0],[a,b]=restore($('rtxt').value.trim()||(f?await f.text():''));dlg.close();say3(a?`已匯入 ${a} 個案場${b?`，${b} 個已是最新`:''}`:b?'這些案場都已是最新':'備份裡沒有案場')}catch(e){$('rerr').textContent=e.message}},
  png,copy:async()=>{try{await navigator.clipboard.writeText(summary().join('\n'));say('已複製')}catch(e){say('這個瀏覽器不允許複製')}}};
-document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(b&&!b.disabled)A[b.dataset.act]?.(b.dataset)});
+Object.assign(A,dbxActs);document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(b&&!b.disabled)A[b.dataset.act]?.(b.dataset)});
 dlg.addEventListener('cancel',()=>{ghost=null;draw()});
 addEventListener('keydown',e=>{if(/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)||dlg.open)return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()=='z'){e.preventDefault();e.shiftKey?A.redo():A.undo()}else if((e.key=='Delete'||e.key=='Backspace')&&feat()&&step()==1){e.preventDefault();A.delfeat()}else if((e.key=='Delete'||e.key=='Backspace')&&R()){e.preventDefault();selOp?A.delop():F().outline?A.use({k:'none'}):A.del()}else if(e.key=='Escape'){ink=[];arm=null;fs=null;tool=base;sel=selOp=null;draw();panel()}else if(R()&&!F().outline&&!selOp&&/^Arrow/.test(e.key)){e.preventDefault();const r=R();r.x+=({ArrowLeft:-10,ArrowRight:10})[e.key]||0;r.y+=({ArrowUp:-10,ArrowDown:10})[e.key]||0;commit()}});
 let size='';const ro=new ResizeObserver(()=>{const s=cv.clientWidth+'x'+cv.clientHeight;if(s==size)return;const first=!size||Math.abs(parseInt(size)-cv.clientWidth)>40;size=s;first?fit():draw()});
 draw();panel();ro.observe($('draw'));
 /* 匯出：iPad 用分享選單，電腦直接下載 */
 dl={save:async({filename,data})=>{const f=new File([data],filename,{type:data.type});if(matchMedia('(pointer:coarse)').matches&&navigator.canShare?.({files:[f]})){await navigator.share({files:[f]});return}const a=document.createElement('a');a.href=URL.createObjectURL(data);a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),6e4)}};
-navigator.storage?.persist?.().catch(()=>{});
+dbxStart();navigator.storage?.persist?.().catch(()=>{});
 if('serviceWorker' in navigator&&location.protocol!='file:')navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script></body></html>
