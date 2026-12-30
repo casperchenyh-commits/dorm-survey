@@ -269,7 +269,7 @@ function keep(){try{localStorage.setItem(KEY,JSON.stringify(store));keepOk=true}
 /* 存到哪裡了：[是否完成, 文字, 可按的動作, 動作文字] */
 
 const savedTo=()=>keepOk?[[1,'已存到'+DEV],...cloudRows()]:[[0,DEV+'存不下，請先匯出 PDF 或備份']];
-function mark(){if(!$('pst'))return;const L=savedTo(),un=untouched(P);$('pname').textContent=P.name;$('pst').textContent=un?'還沒開始畫':L.map((r,i)=>(r[0]?'✓ ':'')+(!i&&r[0]&&innerWidth<=430?'已存':r[1])).join('　');const q=$('sst');if(q){const h=L.map(r=>`<div class="${r[0]?'':'no'}"><i>${r[0]?'✓':'…'}</i><span>${esc(r[1])}</span>${r[2]?`<button data-act="${r[2]}">${r[3]}</button>`:''}</div>`).join('');if(q.innerHTML!=h)q.innerHTML=h}}
+function mark(){if(!$('pst'))return;const L=savedTo(),un=untouched(P);$('pname').textContent=P.name;$('pst').textContent=un?'還沒開始畫':L.map((r,i)=>(r[0]?'✓ ':'')+(!i&&r[0]&&innerWidth<=430?'已存':r[1])).join('　');const q=$('sst');if(q){if(cloudApi&&!cloudAuth&&store.pdf[P.id]&&!P.dirty)L.push(store.pdfDue[P.id]?[0,navigator.onLine?'正在存 PDF 到 Dropbox':'連上網路後自動存 PDF']:[1,'PDF 已存到 Dropbox']);const h=L.map(r=>`<div class="${r[0]?'':'no'}"><i>${r[0]?'✓':'…'}</i><span>${esc(r[1])}</span>${r[2]?`<button data-act="${r[2]}">${r[3]}</button>`:''}</div>`).join('');if(q.innerHTML!=h)q.innerHTML=h}}
 function commit(){for(const f of P.floors)entSync(f);if(msnap){msPut(F(),msnap);msnap=null}if(step()!=2)for(const f of P.floors)if(f.mode!='new')purgeMs(f);const j=JSON.stringify(P);if(j!=last){undo.push(last);if(undo.length>80)undo.shift();redo=[];P.updated=Date.now();P.dirty=true;last=JSON.stringify(P);keep();push()}draw();panel()}
 function swap(a,b){if(!a.length)return;b.push(last);const dirtyId=P.id;P=JSON.parse(a.pop());P.id=dirtyId;P.updated=Date.now();P.dirty=true;store.items[P.id]=P;last=JSON.stringify(P);sel=selOp=fs=null;mi=0;if(!P.floors[fi])fi=0;keep();push();draw();panel()}
 /* ---------- 雲端同步（不分廠商） ----------
@@ -279,10 +279,25 @@ function swap(a,b){if(!a.length)return;b.push(last);const dirtyId=P.id;P=JSON.pa
      list()                   → [{id, rev}]            全部檔案與版本
      get(id)                  → {rev, data}            data 是下面 pack() 的內容
      put(id, data, rev|null)  → rev                    rev 不是最新時丟出 {conflict:true}；null 表示新檔
+     putFile(name, blob)      存一個給人看的檔案，同名就更新
+     delFile(name)            刪掉它；已經不在也算成功
    登入失效時丟出 {auth:true}。 */
 let cloudApi=null,cloudAuth=false,cloudErr='',syncing=false,again=false,syncT;
 store.meta||={};store.tomb||={};
-const pack=p=>{const c=clone(p);for(const k of ['dirty','synced','sample'])delete c[k];return c},same=(a,b)=>JSON.stringify(pack(a))==JSON.stringify(pack(b));
+/* 每個案場另外存一份 PDF：pdf 是檔名，pdfDue 是還沒更新的，pdfOld 是改名或刪除後要清掉的 */
+store.pdf||={};store.pdfDue||={};store.pdfOld||=[];
+const drawn=p=>p.floors.some(f=>f.rooms.length||f.outline),low=t=>t.toLowerCase(),pdfOf1=p=>store.pdf[p.id]??p.pdf,
+ pdfTaken=(n,id)=>Object.values(store.items).some(q=>q.id!=id&&pdfOf1(q)&&low(pdfOf1(q))==low(n));
+/* 決定檔名；同名的案場加上數字，改名就把舊檔排進清除清單 */
+function pdfPlan(p){if(!drawn(p))return;const b=pdfName(p),old=pdfOf1(p);let n=b+'.pdf';for(let i=2;pdfTaken(n,p.id);i++)n=`${b} ${i}.pdf`;if(old&&low(old)!=low(n)&&!pdfTaken(old,p.id))store.pdfOld.push(old);store.pdf[p.id]=p.pdf=n}
+let pdfT,pdfRun1=false,pdfNow=false;
+function pdfPush(ms){clearTimeout(pdfT);if(cloudApi&&(Object.keys(store.pdfDue).length||store.pdfOld.length))pdfT=setTimeout(pdfRun,ms)}
+/* 停筆 8 秒後才做，不打斷畫圖；按「儲存」就馬上做 */
+async function pdfRun(){if(!cloudApi||pdfRun1||cloudAuth||!navigator.onLine)return;if(!pdfNow&&(stroke||act||ink.length||vo||Date.now()-(P.updated||0)<7000)){pdfPush(4000);return}
+ pdfRun1=true;pdfNow=false;let bad=false;try{for(const id of Object.keys(store.pdfDue)){const p=store.items[id];if(!p||!store.pdf[id]){delete store.pdfDue[id];continue}if(p.dirty)continue;const u=p.updated,b=await pdfMake(p);if(!cloudApi)break;await cloudApi.putFile(store.pdf[id],b);if(store.items[id]?.updated==u)delete store.pdfDue[id];keep()}
+  while(cloudApi&&store.pdfOld.length){const n=store.pdfOld[0];if(!pdfTaken(n))await cloudApi.delFile(n);store.pdfOld.shift();keep()}}catch(e){bad=true;if(e?.auth){cloudAuth=true;status('需要重新連接雲端。案場先存在這台裝置')}}
+ pdfRun1=false;mark();pdfPush(bad?30000:4000)}
+const pack=p=>{const c=clone(p);for(const k of ['dirty','synced','sample'])delete c[k];return c},bare=p=>{const c=pack(p);delete c.pdf;return JSON.stringify(c)},same=(a,b)=>bare(a)==bare(b);
 const waiting=()=>Object.values(store.items).filter(p=>p.dirty).length+Object.keys(store.tomb).length;
 const status=t=>{saveMsg=t;if(tab=='site'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName))panel();mark()};
 function push(ms=1500){clearTimeout(syncT);if(cloudApi)syncT=setTimeout(sync,ms)}
@@ -297,16 +312,19 @@ async function sync(){if(!cloudApi)return;if(syncing){again=true;return}
    if(id==P.id&&(ink.length||stroke||vo||act||dlg.open)){held=true;continue}/* 正在畫，這次先不動 */
    if(d?.deleted){if(m?.dirty)store.meta[id]={rev:f.rev};else{store.meta[id]={rev:f.rev,gone:true};if(m){delete store.items[id];if(P.id==id)openP(fresh().id)}}continue}
    if(!Array.isArray(d?.floors))continue;
+   if(d.pdf){store.pdf[id]=d.pdf;if(m)m.pdf=d.pdf}
    if(m?.dirty&&same(m,d)){delete m.dirty;m.synced=true;if(m===P)last=JSON.stringify(P);store.meta[id]={rev:f.rev};continue}
-   let mine=null;if(m?.dirty){/* 兩邊都改過：兩份都留，正在看的那份繼續開著 */const c=clone(m);c.id=uid();c.name=(c.name.slice(0,30)+'（這台的版本）');delete c.synced;store.items[c.id]=c;mine=c.id}
+   let mine=null;if(m?.dirty){/* 兩邊都改過：兩份都留，正在看的那份繼續開著 */const c=clone(m);c.id=uid();c.name=(c.name.slice(0,30)+'（這台的版本）');delete c.synced;delete c.pdf;store.items[c.id]=c;mine=c.id}
    store.items[id]={...d,id,synced:true};store.meta[id]={rev:f.rev};if(P.id==id)openP(mine||id)}
   /* 雲端檔案被人直接刪掉：裝置上的保留，等下次修改再上傳 */
   for(const id in store.meta)if(!remote.has(id)){delete store.meta[id];delete store.tomb[id]}
+  /* 以前沒有 PDF 的案場補一份 */
+  for(const p of Object.values(store.items))if(!pdfOf1(p)&&!p.dirty&&!p.sample&&drawn(p)&&!(held&&p.id==P.id)){p.dirty=true;if(p===P)last=JSON.stringify(P)}
   keep();
   /* 上傳 */
-  for(const p of Object.values(store.items))if(p.dirty){if(held&&p.id==P.id)continue;const u=p.updated,id=p.id,rev=await cloudApi.put(id,pack(p),store.meta[id]?.rev??null);store.meta[id]={rev};const q=store.items[id];if(q&&q.updated==u){delete q.dirty;q.synced=true;if(q===P)last=JSON.stringify(P)}keep()}
-  for(const id in store.tomb){const rev=await cloudApi.put(id,{deleted:true,at:Date.now()},store.meta[id]?.rev??null);store.meta[id]={rev,gone:true};delete store.tomb[id];keep()}
-  if(!cloudApi){syncing=false;return}chrome();status(`已存到 ${cloudApi.name}`);if(waiting()||held)push(held?8000:1500)
+  for(const p of Object.values(store.items))if(p.dirty){if(held&&p.id==P.id)continue;const u=p.updated,id=p.id;pdfPlan(p);const rev=await cloudApi.put(id,pack(p),store.meta[id]?.rev??null);store.meta[id]={rev};if(store.pdf[id])store.pdfDue[id]=1;const q=store.items[id];if(q&&store.pdf[id])q.pdf=store.pdf[id];if(q&&q.updated==u){delete q.dirty;q.synced=true;if(q===P)last=JSON.stringify(P)}keep()}
+  for(const id in store.tomb){const rev=await cloudApi.put(id,{deleted:true,at:Date.now()},store.meta[id]?.rev??null);store.meta[id]={rev,gone:true};delete store.tomb[id];if(store.pdf[id]){store.pdfOld.push(store.pdf[id]);delete store.pdf[id]}delete store.pdfDue[id];keep()}
+  if(!cloudApi){syncing=false;return}chrome();status(`已存到 ${cloudApi.name}`);if(waiting()||held)push(held?8000:1500);pdfPush(pdfNow?50:8000)
  }catch(e){if(!cloudApi);else if(e?.conflict){again=true}else if(e?.auth){cloudAuth=true;status('需要重新連接雲端。案場先存在這台裝置')}else if(e?.full){cloudErr='雲端空間滿了，還沒上傳';status('雲端空間滿了，案場先存在這台裝置')}else{cloudErr='暫時連不上，還沒上傳';status(navigator.onLine?`暫時連不上雲端，先存在這台裝置，稍後再試`:offline());push(30000)}}
  syncing=false;keep();if(again)push(500)}
 addEventListener('online',()=>push(300));addEventListener('offline',()=>{if(cloudApi)sync()});document.addEventListener('visibilitychange',()=>{if(document.visibilityState=='visible')push(300);else keep()});
@@ -319,14 +337,16 @@ function cloudRows(){if(!cloudApi)return[[0,'還沒連接 Dropbox','dbxon','連�
 const DBX_KEY='baypx3ib7ydvocb',DBX='dorm.dbx',DBXV='dorm.dbxv';let dbx=null,dbxTok=null;try{dbx=JSON.parse(localStorage.getItem(DBX))}catch(e){}
 async function dbxToken(form){const r=await fetch('https://api.dropboxapi.com/oauth2/token',{method:'POST',body:new URLSearchParams({client_id:DBX_KEY,...form})});if(r.status==400||r.status==401)throw{auth:true};if(!r.ok)throw Error('dropbox '+r.status);const j=await r.json();dbxTok={t:j.access_token,till:Date.now()+(j.expires_in-300)*1000};return j}
 async function dbxCall(host,path,arg,body){for(let i=0;;i++){if(!dbxTok||dbxTok.till<Date.now())await dbxToken({grant_type:'refresh_token',refresh_token:dbx.rt});
- const content=host=='content',h={Authorization:'Bearer '+dbxTok.t};if(content){h['Dropbox-API-Arg']=JSON.stringify(arg);if(body!=null)h['Content-Type']='application/octet-stream'}else if(arg)h['Content-Type']='application/json';
+ const content=host=='content',h={Authorization:'Bearer '+dbxTok.t};if(content){h['Dropbox-API-Arg']=JSON.stringify(arg).replace(/[\u007f-\uffff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));/* 標頭只能放英數，中文檔名要轉碼 */if(body!=null)h['Content-Type']='application/octet-stream'}else if(arg)h['Content-Type']='application/json';
  const r=await fetch(`https://${host}.dropboxapi.com/2/${path}`,{method:'POST',headers:h,body:content?body:arg?JSON.stringify(arg):undefined});if(r.ok)return r;
  if(r.status==401&&!i){dbxTok=null;continue}if(r.status==401)throw{auth:true};
  if(r.status==409){const s=(await r.json().catch(()=>({}))).error_summary||'';if(/conflict/.test(s))throw{conflict:true};if(/insufficient_space/.test(s))throw{full:true};throw Error(s)}throw Error('dropbox '+r.status)}}
 const dbxApi={name:'Dropbox',
  async list(){const L=[];let j=await(await dbxCall('api','files/list_folder',{path:''})).json();for(;;){for(const f of j.entries){const m=/^([\w-]{1,40})\.json$/.exec(f.name);if(f['.tag']=='file'&&m)L.push({id:m[1],rev:f.rev})}if(!j.has_more)return L;j=await(await dbxCall('api','files/list_folder/continue',{cursor:j.cursor})).json()}},
  async get(id){const r=await dbxCall('content','files/download',{path:`/${id}.json`}),rev=JSON.parse(r.headers.get('dropbox-api-result')).rev;let data=null;try{data=await r.json()}catch(e){}return{rev,data}},
- async put(id,data,rev){return(await(await dbxCall('content','files/upload',{path:`/${id}.json`,mode:rev?{'.tag':'update',update:rev}:'add',autorename:false,mute:true,strict_conflict:true},JSON.stringify(data))).json()).rev}};
+ async put(id,data,rev){return(await(await dbxCall('content','files/upload',{path:`/${id}.json`,mode:rev?{'.tag':'update',update:rev}:'add',autorename:false,mute:true,strict_conflict:true},JSON.stringify(data))).json()).rev},
+ async putFile(name,blob){await dbxCall('content','files/upload',{path:'/'+name,mode:'overwrite',mute:true},blob)},
+ async delFile(name){if(!/^[^\/\\]+\.pdf$/i.test(name))return;try{await dbxCall('api','files/delete_v2',{path:'/'+name})}catch(e){if(!/not_found/.test(e?.message||''))throw e}}};
 /* 去 Dropbox 拿代碼時這一頁可能被關掉或重載，所以驗證碼先記 15 分鐘，回來接著貼 */
 const pkce=()=>{try{const p=JSON.parse(localStorage.getItem(DBXV));if(p&&Date.now()-p.at<9e5)return p.v}catch(e){}return null};
 const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
@@ -338,7 +358,7 @@ const dbxActs={dbxsync:()=>{status('同步中…');sync()},
  dbxno:()=>{localStorage.removeItem(DBXV);dlg.close()},
  dbxgo:async()=>{const code=$('dbxcode').value.trim(),err=t=>{if($('dbxerr'))$('dbxerr').textContent=t};if(!code){err('請先貼上代碼');return}err('連接中…');try{const j=await dbxToken({grant_type:'authorization_code',code,code_verifier:pkce()||''});if(!j.refresh_token)throw Error();dbx={rt:j.refresh_token};localStorage.removeItem(DBXV);localStorage.setItem(DBX,JSON.stringify(dbx));cloudAuth=false;for(const p of real())if(!store.meta[p.id]&&!p.dirty)p.dirty=true;last=JSON.stringify(P);keep();dlg.close();cloudApi=dbxApi;if(untouched(P)){tab='site';$('side').classList.add('open')}else A.saved();chrome();panel();status('同步中…');sync()}catch(e){err(e?.auth?'代碼不對或已過期，請重新打開 Dropbox 取得新的代碼':'連不上 Dropbox，請檢查網路後再試')}},
  dbxoff:()=>ask('<h2>中斷 Dropbox？</h2><p>案場會留在這台裝置，Dropbox 裡的檔案也不會刪除，但之後的修改不再上傳。</p><div class="seg"><button data-act="cancel">取消</button><button class="del" data-act="dbxoffyes">中斷</button></div>'),
- dbxoffyes:async()=>{dlg.close();cloudApi=null;clearTimeout(syncT);dbxCall('api','auth/token/revoke').catch(()=>{});dbx=null;localStorage.removeItem(DBX);store.meta={};store.tomb={};keep();status('已中斷 Dropbox。案場只存在這台裝置，請定期備份。')}};
+ dbxoffyes:async()=>{dlg.close();cloudApi=null;clearTimeout(syncT);dbxCall('api','auth/token/revoke').catch(()=>{});dbx=null;localStorage.removeItem(DBX);store.meta={};store.tomb={};store.pdf={};store.pdfDue={};store.pdfOld=[];clearTimeout(pdfT);keep();status('已中斷 Dropbox。案場只存在這台裝置，請定期備份。')}};
 function openP(id){selN=selW=selE=null;rev=false;msnap=null;vo=null;ink=[];mi=0;arm=null;kind='out';fs=null;P=store.items[id];store.cur=id;purge(id);fi=0;sel=selOp=null;undo=[];redo=[];last=JSON.stringify(P);keep();draw();fit();panel()}
 
 /* ---------- 畫布 ---------- */
@@ -790,7 +810,7 @@ const backup=()=>JSON.stringify({app:'dorm-survey',v:1,at:Date.now(),items:real(
 /* 讀備份：同一案場只留較新的，回傳 [新增或更新, 略過] */
 function restore(t){let d;try{d=JSON.parse(t.trim())}catch(e){throw Error('這不是完整的備份，請重新複製或選檔')}if(d?.app!='dorm-survey'||!Array.isArray(d.items))throw Error('這不是場勘工具的備份');
  const num=v=>typeof v=='number'&&isFinite(v),base=blank(),L=[];for(const p of d.items){if(!p||!Array.isArray(p.floors)||!p.floors.length||!p.floors.every(f=>f&&num(f.level)&&Array.isArray(f.rooms)&&f.rooms.every(q=>q&&num(q.x)&&num(q.y)&&num(q.w)&&num(q.h)&&TYPES[q.type]&&Array.isArray(q.op))&&(!f.outline||Array.isArray(f.outline.pts)&&Array.isArray(f.outline.L))&&(!f.ent||Array.isArray(f.ent)&&f.ent.every(e=>e&&Array.isArray(e.p)&&e.p.length==2&&e.p.every(num)&&num(e.t)&&num(e.i)))&&(f.mode!='new'||Array.isArray(f.now)&&f.now.every(q=>q&&num(q.x)&&num(q.y)&&num(q.w)&&num(q.h)&&TYPES[q.type]&&Array.isArray(q.op)))))throw Error('備份裡有損壞的案場，沒有匯入任何資料');
-  const n={...base,...p,name:String(p.name||'未命名').slice(0,40),id:/^[\w-]{1,40}$/.test(p.id)?p.id:uid(),updated:num(p.updated)?p.updated:Date.now(),dirty:true};for(const f of n.floors){if(f.mode=='new')f.rooms=f.now;delete f.mode;delete f.now;delete f.neu}if(!CITY[n.city])n.city=base.city;if(!BT[n.bt])n.bt=base.bt;delete n.synced;delete n.sample;L.push(n)}
+  const n={...base,...p,name:String(p.name||'未命名').slice(0,40),id:/^[\w-]{1,40}$/.test(p.id)?p.id:uid(),updated:num(p.updated)?p.updated:Date.now(),dirty:true};for(const f of n.floors){if(f.mode=='new')f.rooms=f.now;delete f.mode;delete f.now;delete f.neu}if(!CITY[n.city])n.city=base.city;if(!BT[n.bt])n.bt=base.bt;delete n.synced;delete n.sample;delete n.pdf;L.push(n)}
  let a=0,b=0;for(const n of L){const m=store.items[n.id];if(m&&m.updated>=n.updated){b++;continue}store.items[n.id]=n;a++}const c=store.items[P.id];if(c!==P)openP(P.id);keep();push();chrome();panel();return[a,b]}
 let dl=null;const dlg=$('dlg');function ask(html){dlg.innerHTML=html;if(!dlg.open)dlg.showModal()}const say=t=>{const m=$('msg');if(m)m.textContent=t};
 const summary=()=>{const s=[`${P.name}（${P.city}，${BT[P.bt]}）`,`最多可住 ${E.max} 人（${P.rba?`RBA 每人 ${f2(E.ra)} ㎡、每隔間最多 ${E.cap} 人`:'法定每人 3.6 ㎡'}）；法定 ${E.legal} 人，RBA ${E.rbaMax} 人`];if(E.now)s.push(`預定 ${E.now} 人`);for(const b of E.B)s.push(`${b.f.level<0?'B'+-b.f.level:b.f.level+'F'} ${b.r.name}：${b.r.shape?'':`${f2(b.r.w/100)}×${f2(b.r.h/100)} m，`}${f1(area(b.r))} ㎡，可住 ${b.n} 人`);s.push(E.part.length?'隔間：'+E.part.map(p=>p.t).join('；'):'隔間：目前不需要');for(const f of P.floors)if(f.outline)s.push(`${f.level<0?'B'+-f.level:f.level+'F'} 尺寸（公尺）：`+mlist(f).map((m,i)=>`${i+1} 號${m.t=='f'?mname(m):''} ${f2(mnow(f,m)/100)}${m.v==null?'（推算）':''}`).join('、'));for(const f of P.floors)if(f.outline&&f.step==3&&canNew(f)){const a=f.mode=='new'?f.rooms:altOf(f);if(a)s.push(`${f.level<0?'B'+-f.level:f.level+'F'} 比較：${isShell(f)?'整間不隔':'照現況'} ${pers(f,baseR(f))} 人，${isShell(f)?'排走廊和寢室':'拆掉可拆的牆'} ${pers(f,a)} 人`)}const t=E.ck.filter(c=>c.s=='bad'||c.s=='act').map(c=>'・'+c.t);if(t.length)s.push('要處理：',...t);if(P.note)s.push('備註：'+P.note);return s};
@@ -799,18 +819,22 @@ function pdfOf(pages,title){const enc=new TextEncoder(),out=[],off=[];let n=0;co
  put('%PDF-1.4\n');put(Uint8Array.from([37,226,227,207,211,10]));obj(1,'<</Type/Catalog/Pages 2 0 R>>');obj(2,`<</Type/Pages/Count ${N}/Kids[${pages.map((_,i)=>4+i*3+' 0 R').join(' ')}]>>`);obj(3,`<</Title<${hex}>>>`);
  pages.forEach((p,i)=>{const k=4+i*3,c=`q ${W} 0 0 ${H} 0 0 cm /I Do Q`;obj(k,`<</Type/Page/Parent 2 0 R/MediaBox[0 0 ${W} ${H}]/Resources<</XObject<</I ${k+2} 0 R>>>>/Contents ${k+1} 0 R>>`);obj(k+1,`<</Length ${c.length}>>stream\n${c}\nendstream`);obj(k+2,`<</Type/XObject/Subtype/Image/Width ${p.w}/Height ${p.h}/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length ${p.jpg.length}>>stream\n`,p.jpg,'\nendstream')});
  const x=n,m=off.length;put(`xref\n0 ${m}\n0000000000 65535 f \n`+off.slice(1).map(o=>String(o).padStart(10,'0')+' 00000 n \n').join('')+`trailer<</Size ${m}/Root 1 0 R/Info 3 0 R>>\nstartxref\n${x}\n%%EOF`);return new Blob(out,{type:'application/pdf'})}
-let pdfBusy=false;
-async function pdf(){if(pdfBusy)return;pdfBusy=true;say('正在做 PDF…');try{const W=1400,H=1980,M=60,Z=1.5,wrap=l=>{const o=[];for(let i=0;i<l.length;i+=50)o.push(l.slice(i,i+50));return o.length?o:['']},S=summary(),pages=[''];let y=M;
+/* 任何一個案場都能做，不用先打開；排版一次做完，畫面上的案場不受影響 */
+async function pdfMake(p){const was=[P,E,sel,selOp,selW,selN],pages=[''];P=clone(p);sel=selOp=selW=selN=null;const W=1400,H=1980,M=60,Z=1.5,wrap=l=>{const o=[];for(let i=0;i<l.length;i+=50)o.push(l.slice(i,i+50));return o.length?o:['']},light={'--ink':'#17201e','--mute':'#56635f','--blue':'#1767b1','--red':'#c92a1c','--bg':'#fff','--soft':'#f1f4f2','--tape':'#ffd028','--tapeink':'#1b1a12','--f-bed':'#fff3bf','--f-bath':'#d9ecfb','--f-kit':'#fde0d3','--f-liv':'#e8e4f6','--f-cor':'#f0f2f1','--f-oth':'#e3e8e5','--wood':'#b5651d'},done=[];let y=M;
+ try{E=evaluate(P);const S=summary();
  const room=h=>{if(y+h>H-M-20&&y>M){pages.push('');y=M}},text=(l,sz,w)=>{room(sz*1.55);pages[pages.length-1]+=`<text x="${M}" y="${y+sz}" font-size="${sz}" font-weight="${w}" text-anchor="start">${esc(l)}</text>`;y+=sz*1.55};
  wrap(S[0]).forEach(l=>text(l,32,900));wrap(S[1]).forEach(l=>text(l,25,700));y+=20;
  for(const f of P.floors.filter(f=>f.rooms.length||f.outline)){const rs=[...f.rooms,...(f.outline?[grow(box(f.outline.pts),80)]:[])],a=Math.min(...rs.map(r=>r.x)),b=Math.min(...rs.map(r=>r.y)),c=Math.max(...rs.map(r=>r.x+r.w)),d=Math.max(...rs.map(r=>r.y+r.h)),s=Math.min((W-2*M)/(c-a),1000/(d-b));room((d-b)*s+90);pages[pages.length-1]+=`<text x="${M}" y="${y+30}" font-size="30" font-weight="900" text-anchor="start">${f.level<0?'B'+-f.level:f.level+'F'}</text><g transform="translate(${(W-(c-a)*s)/2-a*s},${y+50-b*s}) scale(${s})">${planSvg(f,s*.7)}</g>`;y+=(d-b)*s+90}
  S.slice(2).flatMap(wrap).forEach(l=>text(l,25,400));
- const light={'--ink':'#17201e','--mute':'#56635f','--blue':'#1767b1','--red':'#c92a1c','--bg':'#fff','--soft':'#f1f4f2','--tape':'#ffd028','--tapeink':'#1b1a12','--f-bed':'#fff3bf','--f-bath':'#d9ecfb','--f-kit':'#fde0d3','--f-liv':'#e8e4f6','--f-cor':'#f0f2f1','--f-oth':'#e3e8e5','--wood':'#b5651d'},done=[];
+ }finally{[P,E,sel,selOp,selW,selN]=was}
  for(const [i,body] of pages.entries()){const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${W*Z}" height="${H*Z}" viewBox="0 0 ${W} ${H}" font-family="Noto Sans TC,PingFang TC,Microsoft JhengHei,sans-serif"><style>text{fill:#17201e;text-anchor:middle}text[text-anchor=start]{text-anchor:start}</style><rect width="100%" height="100%" fill="#fff"/>${body}${pages.length>1?`<text x="${W/2}" y="${H-36}" font-size="20">第 ${i+1} 頁，共 ${pages.length} 頁</text>`:''}</svg>`.replace(/var\((--[a-z-]+)\)/g,(m,k)=>light[k]||m);
   const im=new Image();await new Promise((a,b)=>{im.onload=a;im.onerror=b;im.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg)});const c=document.createElement('canvas');c.width=W*Z;c.height=H*Z;c.getContext('2d').drawImage(im,0,0);const g=await new Promise(r=>c.toBlob(r,'image/jpeg',.92));done.push({w:c.width,h:c.height,jpg:new Uint8Array(await g.arrayBuffer())});c.width=c.height=0}
- const r=await dl.save({filename:P.name.replace(/[\\/:*?"<>|]/g,'_')+'.pdf',data:pdfOf(done,P.name)});say(r==='stop'?'':'PDF 已匯出')}catch(e){say('沒有匯出。可以再試一次，或改用複製文字摘要。')}finally{pdfBusy=false}}
+ return pdfOf(done,p.name)}
+const pdfName=p=>(p.name.replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').replace(/^[\s.]+|[\s.]+$/g,'')||'場勘');
+let pdfBusy=false;
+async function pdf(){if(pdfBusy)return;pdfBusy=true;say('正在做 PDF…');try{const r=await dl.save({filename:pdfName(P)+'.pdf',data:await pdfMake(P)});say(r==='stop'?'':'PDF 已匯出')}catch(e){say('沒有匯出。可以再試一次，或改用複製文字摘要。')}finally{pdfBusy=false}}
 const A={save:()=>{if(vo)vclose();flushM();const had=ink.length;if(step()==1&&had)endOut(true);if(!P.floors.some(f=>f.rooms.length||f.outline)){if(!had)say2('還沒有畫東西，先畫外框');return}ask(`<h2>儲存案場</h2><label class="f"><span>案場名稱</span><input id="svn" type="text" maxlength="40" enterkeyhint="done" autocomplete="off" value="${esc(P.name)}"></label><div class="seg"><button data-act="cancel">取消</button><button class="main" data-act="dosave">儲存</button></div>`);$('svn').select()},
- dosave:()=>{P.name=$('svn').value.trim().slice(0,40)||P.name;delete P.sample;commit();keep();saveNow();A.saved()},
+ dosave:()=>{P.name=$('svn').value.trim().slice(0,40)||P.name;delete P.sample;commit();keep();pdfNow=true;saveNow();pdfPush(300);A.saved()},
  saved:()=>{ask(`<h2>${keepOk?'已儲存':'沒有存成功'}「${esc(P.name)}」</h2><div id="sst" class="rows"></div><p><small>之後的修改會自動儲存。</small></p><div class="seg">${dl?'<button id="bpdf" data-act="pdf">匯出 PDF</button>':''}<button data-act="copy">複製文字摘要</button><button data-act="go" data-do="newp">畫下一個案場</button></div><div class="seg"><button class="main" data-act="cancel">完成</button></div><p id="msg" role="status"></p>`);mark()},
  mine:()=>A.tab({k:'site'}),morek:()=>{moreK=true;draw()},moret:()=>{moreT=true;draw()},go:d=>{dlg.close();A[d.do]?.(d)},
  more:()=>{const st=step(),f=F(),o=f.outline,m=st==2?mlist(f)[mi]:null,b=(d,t,x='')=>`<button data-act="go" data-do="${d}" ${x}>${t}</button>`;ask(`<h2>更多</h2><div class="menu">${[redo.length&&b('redo','重做'),st==1&&o&&b('redraw','重畫外框'),st==1&&!o&&b('step','不畫外框，直接加房間','data-k="3"'),m&&(m.t=='f'||m.t=='o'&&!multi(f)&&o.L.length>4)&&b('deledge',m.t=='o'?`去掉 ${mi+1} 號線`:'刪除'+KIND[m.q.kind]),st==2&&b('edit','尺寸列表'),st==2&&LZH&&!navigator.bluetooth?.requestDevice&&b('laser','連接 Bosch 測距儀'),st==3&&b('tool','畫門','data-k="door"'),st==3&&b('tool','畫窗','data-k="win"'),b('addfloor','加一個樓層'),st<3&&b('tab','建物資料','data-k="info"'),b('tab','依據與說明','data-k="law"')].filter(Boolean).join('')}</div><div class="seg"><button data-act="cancel">關閉</button></div>`)},
@@ -836,8 +860,8 @@ const A={save:()=>{if(vo)vclose();flushM();const had=ink.length;if(step()==1&&ha
  del:()=>{F().rooms=F().rooms.filter(r=>r.id!=sel);sel=selOp=null;commit()},delop:()=>{const r=R();r.op=r.op.filter(o=>o.id!=selOp);selOp=null;commit()},
  split:()=>{const r=R(),n=E.B.find(b=>b.r.id==r.id).n;ask(`<h2>${esc(r.name)}隔成幾間？</h2><div class="rows">${[2,3,4].map(k=>{const c=cutEqual(r,k);if(!c)return'';const as=c.map(q=>sarea(q)/1e4-((+r.deduct||0)+(HOLE[r.id]||0)/1e4)/k),ms=as.map(a=>Math.min(E.lim,Math.max(0,Math.floor(a/E.per+1e-6))));return`<div><button class="t" data-act="dosplit" data-id="${r.id}" data-k="${k}"><b>${k} 間</b>，${as.map(f1).join('、')} ㎡<br><small>共 ${ms.reduce((a,b)=>a+b,0)} 人，原本 ${n} 人</small></button></div>`}).join('')}</div><div class="seg"><button data-act="cancel">取消</button></div>`)},
  dosplit:d=>{if(dlg.open)dlg.close();const i=P.floors.findIndex(f=>f.rooms.some(r=>r.id==d.id));if(i<0)return;fi=i;split(F().rooms.find(r=>r.id==d.id),+d.k);commit()},
- open:d=>{openP(d.id);A.close()},newp:()=>{openP(fresh().id);A.close();say2('新案場，沿最外圍畫一圈')},sample:()=>{const p=sample();store.items[p.id]=p;openP(p.id)},dupp:()=>{const p=clone(P);p.id=uid();p.name=(p.name+' 複本').slice(0,40);p.updated=Date.now();p.dirty=true;delete p.synced;delete p.sample;store.items[p.id]=p;openP(p.id);push()},
- delp:d=>ask(`<h2>刪除「${esc(store.items[d.id].name)}」？</h2><p>刪除後無法復原。</p><div class="seg"><button data-act="cancel">取消</button><button class="del" data-act="delyes" data-id="${esc(d.id)}">刪除</button></div>`),
+ open:d=>{openP(d.id);A.close()},newp:()=>{openP(fresh().id);A.close();say2('新案場，沿最外圍畫一圈')},sample:()=>{const p=sample();store.items[p.id]=p;openP(p.id)},dupp:()=>{const p=clone(P);p.id=uid();delete p.pdf;p.name=(p.name+' 複本').slice(0,40);p.updated=Date.now();p.dirty=true;delete p.synced;delete p.sample;store.items[p.id]=p;openP(p.id);push()},
+ delp:d=>ask(`<h2>刪除「${esc(store.items[d.id].name)}」？</h2><p>刪除後無法復原。${dbx?.rt?'Dropbox 裡的這個案場和 PDF 也會刪除。':''}</p><div class="seg"><button data-act="cancel">取消</button><button class="del" data-act="delyes" data-id="${esc(d.id)}">刪除</button></div>`),
  delyes:d=>{dlg.close();const id=d.id;if(store.meta[id])store.tomb[id]=1;delete store.items[id];if(P.id==id)openP(fresh().id);else{keep();panel()}push()},
  backup:async()=>{const n=real().length;if(!n){say3('還沒有案場可以備份');return}const d=new Date(),z=v=>String(v).padStart(2,'0');try{const q=await dl.save({filename:`場勘備份-${d.getFullYear()}${z(d.getMonth()+1)}${z(d.getDate())}.json`,data:new Blob([backup()],{type:'application/json'})});if(q!=='stop')say3(`已備份 ${n} 個案場`)}catch(e){say3('沒有存成檔案。可以再試一次，或改用「複製備份」')}},
  backcopy:async()=>{const n=real().length;if(!n){say3('還沒有案場可以備份');return}try{await navigator.clipboard.writeText(backup());say3(`已複製 ${n} 個案場，到另一邊按「匯入備份」貼上`)}catch(e){ask(`<h2>複製備份</h2><p>長按下面的文字，全選後複製。</p><textarea id="btxt" readonly rows="6">${esc(backup())}</textarea><div class="seg"><button class="main" data-act="cancel">完成</button></div>`);$('btxt').select()}},
@@ -854,7 +878,7 @@ draw();panel();ro.observe($('draw'));
 let lastFile=null;const getFile=()=>{const u=URL.createObjectURL(lastFile),a=document.createElement('a');a.href=u;a.download=lastFile.name;a.click();setTimeout(()=>URL.revokeObjectURL(u),6e4)},canSh=()=>!!navigator.canShare?.({files:[lastFile]});
 /* 分享選單沒有自動打開，或瀏覽器不能分享檔案：讓使用者自己按 */
 const fileAsk=()=>ask(`<h2>檔案做好了</h2><p>${esc(lastFile.name)}</p><div class="seg">${canSh()?'<button class="main" data-act="fshare">分享或儲存</button>':'<button data-act="fget">下載</button>'}${dbx?.rt?`<button ${canSh()?'':'class="main"'} data-act="fdbx">存到 Dropbox</button>`:''}</div>${canSh()?'':'<p><small>按「下載」沒有反應時，請改存到 Dropbox，或用 Safari 打開這個工具再匯出。</small></p>'}<div class="seg"><button data-act="cancel">關閉</button></div><p id="msg" role="status"></p>`);
-Object.assign(A,{fget:()=>getFile(),fshare:async()=>{try{await navigator.share({files:[lastFile]});say('已匯出')}catch(e){if(e?.name!='AbortError')say('分享選單打不開，請再試一次')}},fdbx:async()=>{say('正在存到 Dropbox…');try{const r=await(await dbxCall('content','files/upload',{path:'/'+lastFile.name,mode:'add',autorename:true,mute:true},lastFile)).json();say('已存到 Dropbox：'+r.name)}catch(e){say(navigator.onLine?'沒有存到 Dropbox，請再試一次':'沒有網路，連上後再試')}}});
+Object.assign(A,{fget:()=>getFile(),fshare:async()=>{try{await navigator.share({files:[lastFile]});say('已匯出')}catch(e){if(e?.name!='AbortError')say('分享選單打不開，請再試一次')}},fdbx:async()=>{say('正在存到 Dropbox…');try{const own=/[.]pdf$/.test(lastFile.name)&&store.pdf[P.id];if(own){await dbxApi.putFile(own,lastFile);say('已存到 Dropbox：'+own)}else{const r=await(await dbxCall('content','files/upload',{path:'/'+lastFile.name,mode:'add',autorename:true,mute:true},lastFile)).json();say('已存到 Dropbox：'+r.name)}}catch(e){say(navigator.onLine?'沒有存到 Dropbox，請再試一次':'沒有網路，連上後再試')}}});
 dl={save:async({filename,data})=>{lastFile=new File([data],filename,{type:data.type});if(!matchMedia('(pointer:coarse)').matches){getFile();return}if(canSh())try{await navigator.share({files:[lastFile]});return}catch(e){if(e?.name=='AbortError')return'stop'}fileAsk();return'stop'}};
 dbxStart();navigator.storage?.persist?.().catch(()=>{});
 if('serviceWorker' in navigator&&location.protocol!='file:')navigator.serviceWorker.register('sw.js').catch(()=>{});
